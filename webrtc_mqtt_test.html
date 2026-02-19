@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Pierre Intercom - WebRTC Test</title>
+<script src="https://unpkg.com/mqtt@5/build/mqtt.min.js"></script>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    max-width: 600px; margin: 0 auto; padding: 16px;
+    background: #0f1729; color: #e0e6ed;
+    min-height: 100vh;
+}
+h1 { color: #22a6b3; font-size: 20px; margin-bottom: 4px; }
+h1 span { font-size: 12px; color: #5a6a7a; font-weight: normal; }
+.section {
+    background: #1a2744; border-radius: 10px; padding: 14px; margin: 10px 0;
+}
+label { font-size: 12px; color: #5a6a7a; display: block; margin-bottom: 4px; }
+input, select {
+    width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #2a3a5a;
+    background: #0f1729; color: #e0e6ed; font-size: 14px; margin-bottom: 8px;
+}
+input:focus { border-color: #22a6b3; outline: none; }
+.row { display: flex; gap: 8px; }
+.row > * { flex: 1; }
+#status {
+    padding: 10px 14px; margin: 10px 0; border-radius: 8px;
+    background: #1a2744; font-size: 13px; border-left: 4px solid #22a6b3;
+}
+#status.ok { border-left-color: #27ae60; background: #1a2f1f; }
+#status.err { border-left-color: #e74c3c; background: #2f1a1a; }
+.btns { display: flex; gap: 8px; margin: 10px 0; flex-wrap: wrap; }
+.btn {
+    padding: 12px 20px; font-size: 14px; font-weight: 600;
+    border: none; border-radius: 10px; cursor: pointer;
+}
+.btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.btn-connect { background: #22a6b3; color: white; }
+.btn-end { background: #e74c3c; color: white; }
+.btn-sound { background: #9b59b6; color: white; }
+video {
+    width: 100%; max-height: 340px; border-radius: 10px;
+    background: #000; margin: 8px 0; object-fit: contain; display: none;
+}
+#log {
+    height: 200px; overflow-y: auto; padding: 10px;
+    background: #0a0e1a; border-radius: 8px; border: 1px solid #1a2744;
+    font-family: 'SF Mono', monospace; font-size: 11px; line-height: 1.5;
+    margin-top: 10px;
+}
+.l-info { color: #22a6b3; } .l-ok { color: #27ae60; }
+.l-err { color: #e74c3c; } .l-dim { color: #4a5568; }
+.stats {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 8px 0;
+    display: none;
+}
+.stat { background: #0f1729; padding: 6px 10px; border-radius: 6px; font-size: 11px; }
+.stat-l { color: #5a6a7a; font-size: 9px; text-transform: uppercase; }
+.stat-v { color: #e0e6ed; font-weight: 600; }
+.hidden { display: none; }
+</style>
+</head><body>
+<h1>Pierre Intercom <span>WebRTC Remote</span></h1>
+
+<div class="section" id="configSection">
+    <label>MQTT Broker (WebSocket)</label>
+    <input id="cfgBroker" value="ws://mqtt.staging.smartpierre.com:8083/mqtt" placeholder="ws://host:port/mqtt">
+    <div class="row">
+        <div><label>Username</label><input id="cfgUser" placeholder="MQTT username"></div>
+        <div><label>Password</label><input id="cfgPass" type="password" placeholder="MQTT password"></div>
+    </div>
+</div>
+
+<div id="status">Enter MQTT credentials and click Connect.</div>
+
+<div class="btns">
+    <button class="btn btn-connect" id="btnConnect" onclick="doConnect()">Connect</button>
+    <button class="btn btn-end" id="btnEnd" onclick="endCall()" disabled>End Call</button>
+    <button class="btn btn-sound" onclick="testSound()">Test Sound</button>
+</div>
+
+<video id="remoteVideo" autoplay playsinline></video>
+<audio id="remoteAudio" autoplay></audio>
+
+<div class="stats" id="statsBox">
+    <div class="stat"><div class="stat-l">ICE</div><div class="stat-v" id="sIce">-</div></div>
+    <div class="stat"><div class="stat-l">RTT</div><div class="stat-v" id="sRtt">-</div></div>
+    <div class="stat"><div class="stat-l">Video</div><div class="stat-v" id="sVideo">-</div></div>
+    <div class="stat"><div class="stat-l">Audio</div><div class="stat-v" id="sAudio">-</div></div>
+    <div class="stat"><div class="stat-l">Candidate</div><div class="stat-v" id="sCand" style="font-size:9px">-</div></div>
+    <div class="stat"><div class="stat-l">Connection</div><div class="stat-v" id="sConn">-</div></div>
+</div>
+
+<div id="log"></div>
+
+<script>
+// ---- State ----
+let mqttClient = null;
+let pc = null;
+let callCtx = { roleID: null, intercomID: null };
+
+// ---- Persistence ----
+function saveConfig() {
+    try {
+        localStorage.setItem('pierre_mqtt_cfg', JSON.stringify({
+            broker: _$('cfgBroker').value,
+            user: _$('cfgUser').value,
+            pass: _$('cfgPass').value
+        }));
+    } catch(e) {}
+}
+function loadConfig() {
+    try {
+        const c = JSON.parse(localStorage.getItem('pierre_mqtt_cfg'));
+        if (c) {
+            if (c.broker) _$('cfgBroker').value = c.broker;
+            if (c.user) _$('cfgUser').value = c.user;
+            if (c.pass) _$('cfgPass').value = c.pass;
+        }
+    } catch(e) {}
+}
+loadConfig();
+
+// ---- Helpers ----
+function _$(id) { return document.getElementById(id); }
+function log(msg, cls) {
+    const el = _$('log');
+    const d = document.createElement('div');
+    d.className = cls || 'l-info';
+    d.textContent = new Date().toLocaleTimeString('en',{hour12:false}) + '  ' + msg;
+    el.appendChild(d);
+    el.scrollTop = el.scrollHeight;
+}
+function setStatus(msg, cls) { const el = _$('status'); el.textContent = msg; el.className = cls || ''; }
+function setStat(id, val) { const el = _$(id); if (el) el.textContent = val; }
+
+// ---- MQTT Connect ----
+function doConnect() {
+    saveConfig();
+    const broker = _$('cfgBroker').value.trim();
+    const user = _$('cfgUser').value.trim();
+    const pass = _$('cfgPass').value;
+
+    if (!broker || !user) { setStatus('Enter broker URL and username', 'err'); return; }
+
+    _$('btnConnect').disabled = true;
+    setStatus('Connecting to MQTT...');
+    log('Connecting to ' + broker + ' as ' + user);
+
+    try {
+        mqttClient = mqtt.connect(broker, {
+            username: user,
+            password: pass,
+            clientId: 'WEBRTC_TEST_' + Math.random().toString(36).substr(2, 8),
+            protocolVersion: 4,
+            reconnectPeriod: 5000,
+            connectTimeout: 10000,
+        });
+
+        mqttClient.on('connect', () => {
+            log('MQTT connected!', 'l-ok');
+            setStatus('Connected. Waiting for call from intercom...', 'ok');
+            mqttClient.subscribe('sdpCall/+/+/makeCall', { qos: 1 });
+            mqttClient.subscribe('sdpCall/+/+/incomingCall', { qos: 1 });
+            mqttClient.subscribe('sdpCall/+/+/terminateCall', { qos: 1 });
+            log('Subscribed to sdpCall topics', 'l-dim');
+            _$('configSection').style.display = 'none';
+        });
+
+        mqttClient.on('error', (err) => {
+            log('MQTT error: ' + err.message, 'l-err');
+            setStatus('MQTT error: ' + err.message, 'err');
+            _$('btnConnect').disabled = false;
+        });
+
+        mqttClient.on('close', () => {
+            log('MQTT disconnected', 'l-dim');
+        });
+
+        mqttClient.on('reconnect', () => {
+            log('MQTT reconnecting...', 'l-dim');
+        });
+
+        mqttClient.on('message', (topic, payload) => {
+            const parts = topic.split('/');
+            if (parts.length < 4) return;
+            const roleID = parts[1];
+            const intercomID = parts[2];
+            const action = parts[3];
+
+            if (action === 'makeCall' || action === 'incomingCall') {
+                try {
+                    const offer = JSON.parse(payload.toString());
+                    callCtx.roleID = roleID;
+                    callCtx.intercomID = intercomID;
+                    log('Incoming call! role=' + roleID.substr(0,8) + '... intercom=' + intercomID.substr(0,8) + '...', 'l-ok');
+                    log('Offer: SDP ' + (offer.offer||'').length + 'B, ICE ' + (offer.iceCandidates||[]).length + ' candidates', 'l-dim');
+                    handleOffer(offer);
+                } catch(e) {
+                    log('Bad offer JSON: ' + e.message, 'l-err');
+                }
+            } else if (action === 'terminateCall') {
+                const text = payload.toString();
+                if (text.includes('"answered"')) return;
+                log('Remote terminate received', 'l-info');
+                endCall();
+            }
+        });
+    } catch(e) {
+        log('Connect error: ' + e.message, 'l-err');
+        setStatus('Connect error: ' + e.message, 'err');
+        _$('btnConnect').disabled = false;
+    }
+}
+
+// ---- WebRTC ----
+async function handleOffer(data) {
+    try {
+        let sdp = data.offer || '';
+        if (sdp.startsWith('OFFER ')) sdp = sdp.substring(6);
+        const iceCandidates = data.iceCandidates || [];
+
+        _$('btnEnd').disabled = false;
+        _$('statsBox').style.display = 'grid';
+        setStatus('Incoming call - connecting...', 'ok');
+
+        const config = {
+            iceServers: [
+                { urls: 'stun:116.203.78.6:3338' },
+                { urls: 'turn:116.203.78.6:3338?transport=udp', username: 'intercom', credential: 'bridge' },
+                { urls: 'turn:116.203.78.6:3338?transport=tcp', username: 'intercom', credential: 'bridge' }
+            ]
+        };
+
+        pc = new RTCPeerConnection(config);
+        window._callStart = Date.now();
+
+        pc.oniceconnectionstatechange = () => {
+            const st = pc.iceConnectionState;
+            const t = Date.now() - window._callStart;
+            setStat('sIce', st);
+            log('ICE: ' + st + ' (T+' + t + 'ms)', (st === 'connected' || st === 'completed') ? 'l-ok' : 'l-dim');
+            if (st === 'connected' || st === 'completed') {
+                setStatus('CONNECTED - media flowing!', 'ok');
+                logCandidatePair();
+            } else if (st === 'failed') {
+                setStatus('ICE failed - check TURN/firewall', 'err');
+            }
+        };
+        pc.onconnectionstatechange = () => setStat('sConn', pc.connectionState);
+        pc.onicecandidate = (ev) => {
+            if (ev.candidate) log('Local ICE: ' + ev.candidate.type + ' ' + ev.candidate.protocol + ' ' + (ev.candidate.address||'') + ':' + (ev.candidate.port||''), 'l-dim');
+        };
+
+        pc.ontrack = (event) => {
+            const t = event.track;
+            log('Remote ' + t.kind + ' track', 'l-ok');
+            if (t.kind === 'video') {
+                const video = _$('remoteVideo');
+                video.srcObject = new MediaStream([t]);
+                video.style.display = 'block';
+                video.play().catch(e => log('Video play: ' + e.message, 'l-err'));
+                t.onunmute = () => log('Video unmuted', 'l-ok');
+            } else if (t.kind === 'audio') {
+                const stream = new MediaStream([t]);
+                try {
+                    const ctx = new AudioContext();
+                    const src = ctx.createMediaStreamSource(stream);
+                    src.connect(ctx.destination);
+                    if (ctx.state === 'suspended') ctx.resume();
+                    window._audioCtx = ctx;
+                    log('Audio playing via AudioContext', 'l-ok');
+                } catch(e) { log('AudioContext: ' + e.message, 'l-err'); }
+                _$('remoteAudio').srcObject = stream;
+                _$('remoteAudio').play().catch(e => log('Audio play: ' + e.message, 'l-err'));
+            }
+        };
+
+        // Set remote offer
+        await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: sdp }));
+        log('Remote description set', 'l-dim');
+
+        // Add remote ICE candidates
+        let added = 0;
+        for (const cStr of iceCandidates) {
+            let c = cStr;
+            if (c.startsWith('ICE ')) c = c.substring(4);
+            const parts = c.split('$');
+            if (parts.length >= 3) {
+                const mid = parts[0];
+                const idx = parseInt(parts[1]);
+                let cSdp = parts.slice(2).join('$');
+                if (cSdp.startsWith('a=')) cSdp = cSdp.substring(2);
+                try {
+                    await pc.addIceCandidate(new RTCIceCandidate({ candidate: cSdp, sdpMid: mid, sdpMLineIndex: idx }));
+                    added++;
+                } catch(e) { log('Bad ICE: ' + e.message, 'l-err'); }
+            }
+        }
+        log('Added ' + added + '/' + iceCandidates.length + ' remote ICE', 'l-dim');
+
+        // Try to add microphone (may fail without HTTPS)
+        try {
+            const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+            for (const track of mic.getAudioTracks()) pc.addTrack(track, mic);
+            log('Microphone added (2-way audio)', 'l-ok');
+        } catch(e) {
+            log('No mic: ' + e.message + ' (receive only)', 'l-err');
+        }
+
+        // Create answer
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        log('Answer created, gathering ICE...', 'l-dim');
+
+        // Wait for ICE gathering
+        await new Promise(resolve => {
+            if (pc.iceGatheringState === 'complete') return resolve();
+            pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') resolve(); };
+            setTimeout(resolve, 5000);
+        });
+
+        const localDesc = pc.localDescription;
+
+        // Build answer JSON (Android-compatible format)
+        const answerJson = { answer: 'ANSWER ' + localDesc.sdp, iceCandidates: [] };
+        let currentMid = '';
+        for (const line of localDesc.sdp.split('\r\n')) {
+            if (line.startsWith('a=mid:')) currentMid = line.substring(6);
+            if (line.startsWith('a=candidate:')) {
+                answerJson.iceCandidates.push('ICE ' + currentMid + '$0$' + line);
+            }
+        }
+
+        // Publish answer via MQTT
+        const answerTopic = 'sdpCall/' + callCtx.roleID + '/' + callCtx.intercomID + '/answerCall';
+        log('Publishing answer to ' + answerTopic.substr(0,40) + '... (' + answerJson.iceCandidates.length + ' ICE)', 'l-info');
+        mqttClient.publish(answerTopic, JSON.stringify(answerJson), { qos: 1 });
+        log('Answer sent via MQTT!', 'l-ok');
+        setStatus('Answer sent - waiting for ICE...', 'ok');
+
+    } catch(e) {
+        log('Error: ' + e.message, 'l-err');
+        setStatus('Error: ' + e.message, 'err');
+        console.error(e);
+    }
+}
+
+// ---- Stats ----
+let _prev = { ab: 0, vb: 0, ts: 0 };
+setInterval(() => {
+    if (!pc) return;
+    pc.getStats().then(stats => {
+        const now = Date.now();
+        const dt = _prev.ts > 0 ? (now - _prev.ts) / 1000 : 0;
+        _prev.ts = now;
+        stats.forEach(r => {
+            if (r.type === 'inbound-rtp' && r.kind === 'audio') {
+                if (dt > 0) setStat('sAudio', ((r.bytesReceived - _prev.ab) * 8 / dt / 1000).toFixed(1) + ' kbps');
+                _prev.ab = r.bytesReceived || 0;
+            }
+            if (r.type === 'inbound-rtp' && r.kind === 'video') {
+                if (dt > 0) setStat('sVideo', ((r.bytesReceived - _prev.vb) * 8 / dt / 1000).toFixed(1) + ' kbps ' + (r.frameWidth||'?') + 'x' + (r.frameHeight||'?'));
+                _prev.vb = r.bytesReceived || 0;
+            }
+            if (r.type === 'candidate-pair' && (r.state === 'succeeded' || r.nominated)) {
+                if (r.currentRoundTripTime !== undefined) setStat('sRtt', (r.currentRoundTripTime * 1000).toFixed(1) + ' ms');
+            }
+        });
+    });
+}, 2000);
+
+function logCandidatePair() {
+    if (!pc) return;
+    pc.getStats().then(stats => {
+        stats.forEach(r => {
+            if (r.type === 'candidate-pair' && r.state === 'succeeded') {
+                let loc = '?', rem = '?';
+                stats.forEach(s => {
+                    if (s.id === r.localCandidateId) loc = s.candidateType + ' ' + (s.protocol||'') + ' ' + (s.address||'');
+                    if (s.id === r.remoteCandidateId) rem = s.candidateType + ' ' + (s.protocol||'') + ' ' + (s.address||'');
+                });
+                log('Pair: [' + loc + '] <-> [' + rem + ']', 'l-ok');
+                setStat('sCand', loc + ' <-> ' + rem);
+            }
+        });
+    });
+}
+
+// ---- Controls ----
+function testSound() {
+    try {
+        const ctx = new AudioContext();
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.frequency.value = 440; g.gain.value = 0.3;
+        osc.connect(g); g.connect(ctx.destination);
+        osc.start(); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.5);
+        osc.stop(ctx.currentTime + 0.5);
+        log('Test beep (440Hz)', 'l-ok');
+    } catch(e) { log('Sound failed: ' + e.message, 'l-err'); }
+}
+
+function endCall() {
+    if (pc) { pc.close(); pc = null; }
+    if (mqttClient && callCtx.roleID && callCtx.intercomID) {
+        const topic = 'sdpCall/' + callCtx.roleID + '/' + callCtx.intercomID + '/terminateCall';
+        mqttClient.publish(topic, '{"terminated":true}', { qos: 1 });
+    }
+    setStatus('Call ended. Waiting for next call...', 'ok');
+    _$('btnEnd').disabled = true;
+    _$('remoteVideo').style.display = 'none';
+    _$('statsBox').style.display = 'none';
+    _prev = { ab: 0, vb: 0, ts: 0 };
+    log('Call ended');
+}
+
+// Resume audio on tap (mobile autoplay policy)
+document.addEventListener('click', () => {
+    if (window._audioCtx && window._audioCtx.state === 'suspended') {
+        window._audioCtx.resume().then(() => log('Audio resumed', 'l-ok'));
+    }
+    const a = _$('remoteAudio');
+    if (a.srcObject && a.paused) a.play().catch(()=>{});
+});
+</script>
+</body></html>
